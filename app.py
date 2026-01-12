@@ -1,95 +1,113 @@
-from flask import Flask,render_template,request,jsonify
+from flask import Flask, render_template, request, jsonify
 import os
-import opendatasets as od
-import openai
 from dotenv import load_dotenv
 from langchain_community.document_loaders import CSVLoader
-from langchain_chroma import Chroma
+from langchain_community.vectorstores import Chroma
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_openai import OpenAIEmbeddings
-from langchain_openai import ChatOpenAI
+from langchain_openai import OpenAIEmbeddings, ChatOpenAI
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_community.chains import RetrievalQA
+from langchain_core.runnables import RunnablePassthrough
+from langchain_core.output_parsers import StrOutputParser
 
 
+app = Flask(__name__, template_folder="templates")
 
-
-
-app=Flask(__name__,template_folder='templates')
 
 load_dotenv()
-openai.api_key = os.getenv('OPENAI_API')
-os.environ['OPENAI_API_KEY'] = os.getenv('OPENAI_API_KEY')
-chunk_size = 1000
-chunk_overlap = 200
+os.environ["OPENAI_API_KEY"] = os.getenv("OPENAI_API_KEY")
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+data =r'D:\Way to Denmark\Projects\AI-powered-hotel-Reservation-and-accommodation-management\hotel_bookings.csv'
+CSV_PATH = os.path.join(BASE_DIR,data)
+PERSIST_DIR = os.path.join(BASE_DIR, "chromadb")
+COLLECTION_NAME = "hotel-reservation-assistant"
 
 
-CSV_path ='hotel_bookings.csv'
-PERSIST_DIR='chromadb'
-COLLECTION_NAME= 'hotel-reservation-assistant'
+if not os.path.exists(CSV_PATH):
+    raise FileNotFoundError(f"CSV file not found at: {CSV_PATH}")
 
-loader = CSVLoader(CSV_path)
-raw_doc=loader.load()
-text_splitter =RecursiveCharacterTextSplitter(chunk_size=chunk_size,chunk_overlap=chunk_overlap)
-doc =text_splitter.split_documents(raw_doc)
+
+loader = CSVLoader(CSV_PATH)
+documents = loader.load()
+
+
+text_splitter = RecursiveCharacterTextSplitter(
+    chunk_size=1000,
+    chunk_overlap=200
+)
+documents = text_splitter.split_documents(documents)
+
 
 embeddings = OpenAIEmbeddings()
 
+
 if os.path.exists(PERSIST_DIR):
-    vectorstore = Chroma(collection_name=COLLECTION_NAME,
-                         embedding_function=embeddings,
-                         persist_directory=PERSIST_DIR)
-    
+    vectorstore = Chroma(
+        persist_directory=PERSIST_DIR,
+        collection_name=COLLECTION_NAME,
+        embedding_function=embeddings
+    )
 else:
-     vectorstore = Chroma.from_documents(documents=doc,
-                                         collection_name=COLLECTION_NAME,
-                                         embedding=embeddings,
-                                         persist_directory=PERSIST_DIR)
-    
+    vectorstore = Chroma.from_documents(
+        documents=documents,
+        embedding=embeddings,
+        persist_directory=PERSIST_DIR,
+        collection_name=COLLECTION_NAME
+    )
+    vectorstore.persist()
 
-vectorstore.persist()
+retriever = vectorstore.as_retriever(search_kwargs={"k": 3})
 
-
-
-retriever = vectorstore.as_retriever(search_type='similarity', search_kwargs={'k':3})
-
-print('vectorization is done')
-llm=ChatOpenAI(model='gpt-3.5-turbo',temperature=0.1,max_tokens=500)
+print("Vector database ready")
 
 
-prompt=ChatPromptTemplate.from_messages([
-    ('system',"You are an AI assistant for a hotel booking & reservation system. "
-               "Always respond clearly based on available booking data.\n\nContext: {context}"),
-    ('human','{question}')
-    
-])
-        
-        
-
-
-Q_A_chain = RetrievalQA.from_chain_type(
-    llm=llm,
-    chain_type = 'stuff',
-    retriever=retriever,
-    chain_type_kwargs = {'prompt':prompt}
+llm = ChatOpenAI(
+    model="gpt-3.5-turbo",
+    temperature=0.1
 )
 
-@app.route('/',methods=['GET'])
+
+prompt = ChatPromptTemplate.from_messages([
+    (
+        "system",
+        "You are an AI assistant for a hotel booking and reservation system. "
+        "Answer strictly using the provided booking data.\n\nContext:\n{context}"
+    ),
+    ("human", "{question}")
+])
+
+
+rag_chain = (
+    {
+        "context": retriever,
+        "question": RunnablePassthrough()
+    }
+    | prompt
+    | llm
+    | StrOutputParser()
+)
+
+
+@app.route("/", methods=["GET"])
 def index():
-    return render_template('index.html')
+    return render_template("index.html")
 
 
-@app.route('/ask',methods=['POST'])
-def ask_qs():
-    user_query = request.json.get('question')
+@app.route("/ask", methods=["POST"])
+def ask():
+    data = request.get_json()
+    user_query = data.get("question")
+
     if not user_query:
-        return jsonify({'error': 'No question provided'}), 400 
+        return jsonify({"error": "No question provided"}), 400
+
     try:
-        result = Q_A_chain.invoke({'query': user_query})
-        return jsonify({'answer': result['result']})
+        answer = rag_chain.invoke(user_query)
+        return jsonify({"answer": answer})
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
-    
-if __name__ == '__main__':
-    app.run(debug=True,port=5000)
-        
+        return jsonify({"error": str(e)}), 500
+
+
+
+if __name__ == "__main__":
+    app.run(debug=True, port=5000)
